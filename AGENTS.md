@@ -2,7 +2,7 @@
 
 ## Architecture
 
-This is an Android WebView shell that wraps a Vue3 web app. The web app lives in the `hqhelper/` git submodule (source: `github.com/InfSein/hqhelper-dawntrail`). The Android layer (`app/`) loads built web assets from local storage via a custom `https://applocal/` URL scheme intercepted by `LocalWebViewClient`.
+This is an Android WebView shell that wraps a Vue3 web app. The web app lives in the `hqhelper/` git submodule (source: `github.com/InfSein/hqhelper`). The Android layer (`app/`) loads built web assets from local storage via a custom `https://applocal/` URL scheme intercepted by `LocalWebViewClient`.
 
 All user-facing UI is the Vue3 app. The Kotlin code handles: WebView hosting, OTA update download/extraction, and a JavaScript bridge (`androidAPI.checkUpdate()`).
 
@@ -64,7 +64,7 @@ Tests use `@Config(sdk = [36])` and `@GraphicsMode(GraphicsMode.Mode.NATIVE)` fo
 
 ## CI
 
-- `build-android.yml`: full pipeline — checkout with submodules → build Vue3 → copy assets → build debug APK → upload artifact.
+- `build-android.yml`: full pipeline — checkout with submodules → build Vue3 → copy assets → build release APK → upload artifact & create GitHub Release.
 - `update-submodule.yml`: auto-updates the `hqhelper` submodule via PR on `repository_dispatch`.
 
 ## Conventions

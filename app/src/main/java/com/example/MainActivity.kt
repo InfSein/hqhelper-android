@@ -63,6 +63,8 @@ enum class AppState {
 
 class MainActivity : ComponentActivity() {
     private var webView: WebView? = null
+    // 复用单个 OkHttpClient 实例，避免每次检查更新和下载重复创建连接池
+    private val httpClient by lazy { OkHttpClient() }
 
     // UI state
     private var appState by mutableStateOf(AppState.IDLE)
@@ -75,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private var showConfirmDialog by mutableStateOf(false)
     private var isAssetsReady by mutableStateOf(false)
     private var isAppUpdate by mutableStateOf(false)
+    private var canGoBack by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -125,8 +128,9 @@ class MainActivity : ComponentActivity() {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                         // Keep track of our system back gesture inside the WebView
-                        BackHandler(enabled = webView?.canGoBack() == true) {
+                        BackHandler(enabled = canGoBack) {
                             webView?.goBack()
+                            canGoBack = webView?.canGoBack() == true
                         }
 
                         if (!isAssetsReady) {
@@ -150,7 +154,8 @@ class MainActivity : ComponentActivity() {
                                 onWebViewCreated = { createdWebView ->
                                     webView = createdWebView
                                     createdWebView.loadUrl("https://applocal/index.html")
-                                }
+                                },
+                                onCanGoBackChanged = { canGoBack = it }
                             )
                         }
 
@@ -191,12 +196,11 @@ class MainActivity : ComponentActivity() {
         if (appState != AppState.IDLE) return
         appState = AppState.CHECKING
 
-        val client = OkHttpClient()
         val request = Request.Builder()
             .url("https://hqhelper.nbb.fan/version.json")
             .build()
 
-        client.newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     appState = AppState.IDLE
@@ -207,66 +211,68 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onResponse(call: Call, response: Response) {
-                runOnUiThread {
-                    appState = AppState.IDLE
-                }
-                if (!response.isSuccessful) {
+                response.use { res ->
                     runOnUiThread {
-                        if (!silentOnUpToDate) {
-                            showErrorDialog = "Server responded with code ${response.code}"
-                        }
+                        appState = AppState.IDLE
                     }
-                    return
-                }
-
-                try {
-                    val responseStr = response.body?.string() ?: ""
-                    val json = JSONObject(responseStr)
-
-                    // 1. Check for App update first
-                    val remoteAppVersion = json.optString("android", "")
-                    val currentAppVersion = getAppVersionName()
-                    if (remoteAppVersion.isNotEmpty() && remoteAppVersion != currentAppVersion) {
+                    if (!res.isSuccessful) {
                         runOnUiThread {
-                            isAppUpdate = true
-                            updateVersion = remoteAppVersion
-                            val dlinkAndroid = json.optString("dlink_android", "")
-                            val clientInfo = json.optJSONObject("client_info")
-                            val recommProxy = clientInfo?.optString("recomm_proxy", "") ?: ""
-                            updateUrl = dlinkAndroid.replace("~PROXY", recommProxy)
-                            showConfirmDialog = true
+                            if (!silentOnUpToDate) {
+                                showErrorDialog = "Server responded with code ${res.code}"
+                            }
                         }
                         return
                     }
 
-                    // 2. Fallback to hqhelper update
-                    val remoteVersion = json.getString("hqhelper")
-                    val dlinkHqHelper = json.getString("dlink_hqhelper")
+                    try {
+                        val responseStr = res.body?.string() ?: ""
+                        val json = JSONObject(responseStr)
 
-                    val clientInfo = json.optJSONObject("client_info")
-                    val recommProxy = clientInfo?.optString("recomm_proxy", "") ?: ""
+                        // 1. Check for App update first
+                        val remoteAppVersion = json.optString("android", "")
+                        val currentAppVersion = getAppVersionName()
+                        if (remoteAppVersion.isNotEmpty() && remoteAppVersion != currentAppVersion) {
+                            runOnUiThread {
+                                isAppUpdate = true
+                                updateVersion = remoteAppVersion
+                                val dlinkAndroid = json.optString("dlink_android", "")
+                                val clientInfo = json.optJSONObject("client_info")
+                                val recommProxy = clientInfo?.optString("recomm_proxy", "") ?: ""
+                                updateUrl = dlinkAndroid.replace("~PROXY", recommProxy)
+                                showConfirmDialog = true
+                            }
+                            return
+                        }
 
-                    runOnUiThread {
-                        readLocalVersion()
+                        // 2. Fallback to hqhelper update
+                        val remoteVersion = json.getString("hqhelper")
+                        val dlinkHqHelper = json.getString("dlink_hqhelper")
 
-                        if (remoteVersion != currentLocalVersion) {
-                            isAppUpdate = false
-                            updateVersion = remoteVersion
-                            var url = dlinkHqHelper.replace("~VERSION", remoteVersion)
-                            url = url.replace("~PROXY", recommProxy)
-                            updateUrl = url
-                            showConfirmDialog = true
-                        } else {
-                            if (!silentOnUpToDate) {
-                                showUpToDatePrompt = true
+                        val clientInfo = json.optJSONObject("client_info")
+                        val recommProxy = clientInfo?.optString("recomm_proxy", "") ?: ""
+
+                        runOnUiThread {
+                            readLocalVersion()
+
+                            if (remoteVersion != currentLocalVersion) {
+                                isAppUpdate = false
+                                updateVersion = remoteVersion
+                                var url = dlinkHqHelper.replace("~VERSION", remoteVersion)
+                                url = url.replace("~PROXY", recommProxy)
+                                updateUrl = url
+                                showConfirmDialog = true
+                            } else {
+                                if (!silentOnUpToDate) {
+                                    showUpToDatePrompt = true
+                                }
                             }
                         }
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    runOnUiThread {
-                        if (!silentOnUpToDate) {
-                            showErrorDialog = "Failed to parse update info: ${e.localizedMessage}"
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        runOnUiThread {
+                            if (!silentOnUpToDate) {
+                                showErrorDialog = "Failed to parse update info: ${e.localizedMessage}"
+                            }
                         }
                     }
                 }
@@ -279,10 +285,9 @@ class MainActivity : ComponentActivity() {
         appState = AppState.DOWNLOADING
         progress = 0f
 
-        val client = OkHttpClient()
         val request = Request.Builder().url(updateUrl).build()
 
-        client.newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     appState = AppState.IDLE
@@ -291,92 +296,102 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onResponse(call: Call, response: Response) {
-                if (!response.isSuccessful) {
-                    runOnUiThread {
-                        appState = AppState.IDLE
-                        showErrorDialog = "Server returned code ${response.code} during download"
-                    }
-                    return
-                }
-
-                val body = response.body
-                if (body == null) {
-                    runOnUiThread {
-                        appState = AppState.IDLE
-                        showErrorDialog = "Empty download body received"
-                    }
-                    return
-                }
-
-                try {
-                    val totalBytes = body.contentLength()
-                    val suffix = if (isAppUpdate) "apk" else "zip"
-                    val tempFile = File(cacheDir, "update.$suffix")
-
-                    var bytesCopied = 0L
-                    body.byteStream().use { input ->
-                        tempFile.outputStream().use { output ->
-                            val buffer = ByteArray(8192)
-                            var bytes = input.read(buffer)
-                            while (bytes >= 0) {
-                                output.write(buffer, 0, bytes)
-                                bytesCopied += bytes
-                                if (totalBytes > 0) {
-                                    progress = bytesCopied.toFloat() / totalBytes
-                                }
-                                bytes = input.read(buffer)
-                            }
-                        }
-                    }
-
-                    if (isAppUpdate) {
+                response.use { res ->
+                    if (!res.isSuccessful) {
                         runOnUiThread {
                             appState = AppState.IDLE
-                            installApk(tempFile)
+                            showErrorDialog = "Server returned code ${res.code} during download"
                         }
                         return
                     }
 
-                    // Done downloading, change status to extracting
-                    runOnUiThread {
-                        appState = AppState.EXTRACTING
+                    val body = res.body
+                    if (body == null) {
+                        runOnUiThread {
+                            appState = AppState.IDLE
+                            showErrorDialog = "Empty download body received"
+                        }
+                        return
                     }
 
-                    val destDir = File(filesDir, "www")
-                    val tempExtractDir = File(cacheDir, "extracted_temp")
-                    if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
-                    tempExtractDir.mkdirs()
+                    try {
+                        val totalBytes = body.contentLength()
+                        val suffix = if (isAppUpdate) "apk" else "zip"
+                        val tempFile = File(cacheDir, "update.$suffix")
 
-                    unzip(tempFile, tempExtractDir)
+                        var bytesCopied = 0L
+                        var lastReportedProgress = 0f
+                        body.byteStream().use { input ->
+                            tempFile.outputStream().use { output ->
+                                val buffer = ByteArray(8192)
+                                var bytes = input.read(buffer)
+                                while (bytes >= 0) {
+                                    output.write(buffer, 0, bytes)
+                                    bytesCopied += bytes
+                                    if (totalBytes > 0) {
+                                        val currentProgress = bytesCopied.toFloat() / totalBytes
+                                        // 节流并在主线程更新下载进度，避免后台线程频繁写 Compose 状态
+                                        if (currentProgress - lastReportedProgress >= 0.01f || bytesCopied == totalBytes) {
+                                            lastReportedProgress = currentProgress
+                                            runOnUiThread {
+                                                progress = currentProgress
+                                            }
+                                        }
+                                    }
+                                    bytes = input.read(buffer)
+                                }
+                            }
+                        }
 
-                    val webRootDir = findDirectoryContainingIndex(tempExtractDir) ?: tempExtractDir
+                        if (isAppUpdate) {
+                            runOnUiThread {
+                                appState = AppState.IDLE
+                                installApk(tempFile)
+                            }
+                            return
+                        }
 
-                    if (destDir.exists()) {
-                        destDir.deleteRecursively()
-                    }
-                    destDir.mkdirs()
+                        // Done downloading, change status to extracting
+                        runOnUiThread {
+                            appState = AppState.EXTRACTING
+                        }
 
-                    copyDirectory(webRootDir, destDir)
+                        val destDir = File(filesDir, "www")
+                        val tempExtractDir = File(cacheDir, "extracted_temp")
+                        if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+                        tempExtractDir.mkdirs()
 
-                    // Write correct matching version.json in target directory
-                    val localVersionJson = File(destDir, "version.json")
-                    localVersionJson.writeText("{\"hqhelper\":\"$updateVersion\"}")
+                        unzip(tempFile, tempExtractDir)
 
-                    // Cleanup
-                    tempFile.delete()
-                    tempExtractDir.deleteRecursively()
+                        val webRootDir = findDirectoryContainingIndex(tempExtractDir) ?: tempExtractDir
 
-                    runOnUiThread {
-                        appState = AppState.IDLE
-                        readLocalVersion()
-                        Toast.makeText(this@MainActivity, getString(R.string.status_success), Toast.LENGTH_LONG).show()
-                        webView?.loadUrl("https://applocal/index.html")
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    runOnUiThread {
-                        appState = AppState.IDLE
-                        showErrorDialog = "Failed to copy and unzip: ${e.localizedMessage}"
+                        if (destDir.exists()) {
+                            destDir.deleteRecursively()
+                        }
+                        destDir.mkdirs()
+
+                        copyDirectory(webRootDir, destDir)
+
+                        // Write correct matching version.json in target directory
+                        val localVersionJson = File(destDir, "version.json")
+                        localVersionJson.writeText("{\"hqhelper\":\"$updateVersion\"}")
+
+                        // Cleanup
+                        tempFile.delete()
+                        tempExtractDir.deleteRecursively()
+
+                        runOnUiThread {
+                            appState = AppState.IDLE
+                            readLocalVersion()
+                            Toast.makeText(this@MainActivity, getString(R.string.status_success), Toast.LENGTH_LONG).show()
+                            webView?.loadUrl("https://applocal/index.html")
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        runOnUiThread {
+                            appState = AppState.IDLE
+                            showErrorDialog = "Failed to copy and unzip: ${e.localizedMessage}"
+                        }
                     }
                 }
             }
@@ -431,7 +446,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         if (appState == AppState.DOWNLOADING) {
                             LinearProgressIndicator(
-                                progress = progress,
+                                progress = { progress },
                                 modifier = Modifier.fillMaxWidth()
                             )
                         } else {
@@ -495,6 +510,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun WebViewScreen(
     onWebViewCreated: (WebView) -> Unit,
+    onCanGoBackChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -517,7 +533,7 @@ fun WebViewScreen(
                 // Inject JavaScript interface
                 addJavascriptInterface(AndroidAPI(context as MainActivity), "androidAPI")
 
-                webViewClient = LocalWebViewClient(context.filesDir)
+                webViewClient = LocalWebViewClient(context.filesDir, onCanGoBackChanged)
                 scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
 
                 onWebViewCreated(this)
@@ -536,7 +552,20 @@ class AndroidAPI(private val activity: MainActivity) {
     }
 }
 
-class LocalWebViewClient(private val filesDir: File) : WebViewClient() {
+class LocalWebViewClient(
+    private val filesDir: File,
+    private val onCanGoBackChanged: (Boolean) -> Unit = {}
+) : WebViewClient() {
+    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        super.doUpdateVisitedHistory(view, url, isReload)
+        onCanGoBackChanged(view?.canGoBack() == true)
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+        super.onPageFinished(view, url)
+        onCanGoBackChanged(view?.canGoBack() == true)
+    }
+
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
         val interceptPrefix = "https://applocal/"
@@ -546,16 +575,24 @@ class LocalWebViewClient(private val filesDir: File) : WebViewClient() {
             if (cleanPath.isEmpty() || cleanPath == "/") {
                 cleanPath = "index.html"
             }
-            val file = File(filesDir, "www/$cleanPath")
-            if (file.exists() && file.isFile) {
-                try {
+            val wwwRoot = File(filesDir, "www")
+            val file = File(wwwRoot, cleanPath)
+            try {
+                // 校验目标文件位于 www 目录内，防止路径穿越读取应用私有目录
+                val canonicalRoot = wwwRoot.canonicalPath
+                val canonicalRootPrefix = if (canonicalRoot.endsWith(File.separator)) {
+                    canonicalRoot
+                } else {
+                    canonicalRoot + File.separator
+                }
+                if (file.canonicalPath.startsWith(canonicalRootPrefix) && file.exists() && file.isFile) {
                     val mimeType = getMimeType(cleanPath)
                     val encoding = "UTF-8"
                     val stream = FileInputStream(file)
                     return WebResourceResponse(mimeType, encoding, stream)
-                } catch (e: Exception) {
-                    e.printStackTrace()
                 }
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
             // Return empty 404 response to prevent resolving to network and triggering ERR_NAME_NOT_RESOLVED
             return WebResourceResponse("text/html", "UTF-8", java.io.ByteArrayInputStream(ByteArray(0)))
@@ -566,7 +603,7 @@ class LocalWebViewClient(private val filesDir: File) : WebViewClient() {
     private fun getMimeType(path: String): String {
         return when {
             path.endsWith(".html", ignoreCase = true) -> "text/html"
-            path.endsWith(".js", ignoreCase = true) -> "text/javascript"
+            path.endsWith(".js", ignoreCase = true) || path.endsWith(".mjs", ignoreCase = true) -> "text/javascript"
             path.endsWith(".css", ignoreCase = true) -> "text/css"
             path.endsWith(".png", ignoreCase = true) -> "image/png"
             path.endsWith(".jpg", ignoreCase = true) || path.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
@@ -578,6 +615,7 @@ class LocalWebViewClient(private val filesDir: File) : WebViewClient() {
             path.endsWith(".ttf", ignoreCase = true) -> "font/ttf"
             path.endsWith(".otf", ignoreCase = true) -> "font/otf"
             path.endsWith(".json", ignoreCase = true) -> "application/json"
+            path.endsWith(".wasm", ignoreCase = true) -> "application/wasm"
             path.endsWith(".ico", ignoreCase = true) -> "image/x-icon"
             else -> "application/octet-stream"
         }
@@ -586,12 +624,20 @@ class LocalWebViewClient(private val filesDir: File) : WebViewClient() {
 
 // Global helper methods
 private fun unzip(zipFile: File, targetDirectory: File) {
+    val canonicalTargetDir = targetDirectory.canonicalPath
+    val canonicalTargetPrefix = if (canonicalTargetDir.endsWith(File.separator)) {
+        canonicalTargetDir
+    } else {
+        canonicalTargetDir + File.separator
+    }
     ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
         var entry = zis.nextEntry
         val buffer = ByteArray(8192)
         while (entry != null) {
             val file = File(targetDirectory, entry.name)
-            if (!file.canonicalPath.startsWith(targetDirectory.canonicalPath)) {
+            val canonicalFilePath = file.canonicalPath
+            // 校验解压路径边界，防止同前缀目录名绕过 Zip Slip 检查
+            if (canonicalFilePath != canonicalTargetDir && !canonicalFilePath.startsWith(canonicalTargetPrefix)) {
                 throw SecurityException("Malicious zip entry: ${entry.name}")
             }
             if (entry.isDirectory) {

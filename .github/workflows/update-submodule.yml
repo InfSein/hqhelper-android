@@ -3,6 +3,7 @@ name: Update Submodule and Auto Merge PR
 on:
   repository_dispatch:
     types: [update-submodule]
+  workflow_dispatch:
 
 jobs:
   update-submodule:
@@ -25,6 +26,7 @@ jobs:
 
       - name: Update submodule
         run: |
+          git submodule sync --recursive
           git submodule update --remote hqhelper
           git add hqhelper
 
@@ -37,17 +39,17 @@ jobs:
             echo "changed=true" >> $GITHUB_OUTPUT
           fi
 
-      - name: Exit if no submodule changes
+      - name: Skip if no submodule changes
         if: steps.check_changes.outputs.changed == 'false'
-        run: |
-          echo "No submodule update, exiting."
-          exit 0
+        run: echo "No submodule update, skipping PR creation."
 
       - name: Commit submodule update
+        if: steps.check_changes.outputs.changed == 'true'
         run: |
           git commit -m "chore: update hqhelper submodule to latest"
 
       - name: Create Pull Request
+        if: steps.check_changes.outputs.changed == 'true'
         id: cpr
         uses: peter-evans/create-pull-request@v5
         with:
@@ -58,19 +60,13 @@ jobs:
           branch: update-submodule-${{ github.run_id }}
           delete-branch: true
 
-      - name: Enable auto-merge
-        if: steps.cpr.outputs.pull-request-url != ''
-        uses: peter-evans/enable-pull-request-automerge@v3
-        with:
-          token: ${{ secrets.ACTIONS_PAT }}
-          pull-request-number: ${{ steps.cpr.outputs.pull-request-number }}
-          merge-method: squash
-
-      - name: Delete branch
-        if: steps.cpr.outputs.pull-request-merged == 'true'
-        run: |
-          gh api \
-            -X DELETE \
-            repos/${{ github.repository }}/git/refs/heads/update-submodule-${{ github.run_id }}
+      - name: Merge Pull Request and delete branch
+        if: steps.check_changes.outputs.changed == 'true' && steps.cpr.outputs.pull-request-number != ''
         env:
           GH_TOKEN: ${{ secrets.ACTIONS_PAT }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: |
+          # 优先尝试开启自动合并；若仓库未启用 Auto-merge 或无需等待检查，则直接合并并删除临时分支
+          if ! gh pr merge "$PR_NUMBER" --auto --squash --delete-branch; then
+            gh pr merge "$PR_NUMBER" --squash --delete-branch
+          fi
